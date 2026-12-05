@@ -1,30 +1,22 @@
 import requests
 import pandas as pd
-import json
-
-# Load token from config
-with open("config.json") as f:
-    config = json.load(f)
-
-headers = {
-    "access-token": config["access_token"],
-    "Content-Type": "application/json"
-}
+from settings import dhan_access_token
 
 # Step 1: Get LTP of NIFTY or BANKNIFTY
 def get_ltp(security_id, instrument_type="INDEX"):
     url = "https://api.dhan.co/market/quotes/latest"
+    headers = {
+        "access-token": dhan_access_token(),
+        "Content-Type": "application/json",
+    }
     params = {
         "securityId": security_id,
         "exchangeSegment": "NFO",
         "instrumentType": instrument_type
     }
-    r = requests.get(url, headers=headers, params=params)
-    if r.status_code == 200:
-        return r.json().get("lastTradedPrice", 0) / 100
-    else:
-        print("❌ LTP fetch failed:", r.text)
-        return None
+    response = requests.get(url, headers=headers, params=params, timeout=(5, 15))
+    response.raise_for_status()
+    return response.json().get("lastTradedPrice", 0) / 100
 
 # Step 2: Download live instrument list
 def download_instrument_master():

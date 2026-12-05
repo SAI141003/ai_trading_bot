@@ -1,0 +1,5 @@
+{
+  "dry_run": true,
+  "live_trading_enabled": false,
+  "underlying": "BANKNIFTY"
+}
