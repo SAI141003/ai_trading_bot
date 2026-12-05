@@ -4,7 +4,8 @@ import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import classification_report, confusion_matrix
-import joblib
+
+from model_runtime import export_model
 
 # 📄 Load labeled data
 df = pd.read_csv("training_data.csv")
@@ -29,8 +30,7 @@ print("\n✅ Model Evaluation:")
 print(confusion_matrix(y_test, y_pred))
 print(classification_report(y_test, y_pred))
 
-# 💾 Save Model
-joblib.dump(model, "option_signal_model.pkl")
-print("\n📦 Model saved as option_signal_model.pkl")
+export_model(model)
+print("\nModel exported as option_signal_model.onnx")
 
 

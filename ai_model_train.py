@@ -6,7 +6,8 @@ import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import classification_report
-import joblib
+
+from model_runtime import export_model
 
 # 🔍 Download NIFTY historical data
 df = yf.download("^NSEI", interval="15m", period="60d")
@@ -39,7 +40,6 @@ y_pred = model.predict(X_test)
 print("\n🧪 Classification Report:\n")
 print(classification_report(y_test, y_pred))
 
-# 💾 Save model for later use
-joblib.dump(model, "option_signal_model.pkl")
-print("✅ Model saved as option_signal_model.pkl")
+export_model(model)
+print("Model exported as option_signal_model.onnx")
 

@@ -1,45 +1,48 @@
-# 📁 dhan_api.py (fully updated)
-
-import json
 import requests
 
-# 🔧 Load access token from config.json
-with open("config.json") as f:
-    config = json.load(f)
+from settings import (
+    dhan_access_token,
+    load_config,
+    require_live_trading_enabled,
+)
 
-ACCESS_TOKEN = config.get("access_token")
-HEADERS = {
-    "accept": "application/json",
-    "access-token": ACCESS_TOKEN,
-    "Content-Type": "application/json"
-}
 
-# ✅ Fetch Latest Traded Price (LTP)
+def _headers():
+    return {
+        "accept": "application/json",
+        "access-token": dhan_access_token(),
+        "Content-Type": "application/json",
+    }
+
+
 def get_ltp(security_id, exchange_segment="NSE", instrument_type="INDEX"):
-    try:
-        url = f"https://api.dhan.co/market/quotes/latest"
-        payload = {
+    response = requests.post(
+        "https://api.dhan.co/market/quotes/latest",
+        json={
             "security_id": security_id,
             "exchange_segment": exchange_segment,
-            "instrument_type": instrument_type
-        }
-        res = requests.post(url, json=payload, headers=HEADERS)
-        if res.status_code == 200:
-            data = res.json()
-            return float(data.get("last_traded_price", 0)) / 100
-        else:
-            print("❌ Failed to fetch LTP:", res.text)
-            return None
-    except Exception as e:
-        print("⚠️ LTP Exception:", e)
-        return None
+            "instrument_type": instrument_type,
+        },
+        headers=_headers(),
+        timeout=(5, 15),
+    )
+    response.raise_for_status()
+    data = response.json()
+    if "last_traded_price" not in data:
+        raise ValueError("Dhan quote response did not contain last_traded_price")
+    return float(data["last_traded_price"]) / 100
 
 
-# ✅ Place Market Order
 def place_market_order(security_id, exchange_segment, instrument_type, transaction_type, quantity):
-    try:
-        url = "https://api.dhan.co/orders"
-        payload = {
+    config = load_config()
+    if config["dry_run"]:
+        print(f"[Dry Run] Would place {transaction_type} order for {security_id}")
+        return False
+    require_live_trading_enabled(config)
+
+    response = requests.post(
+        "https://api.dhan.co/orders",
+        json={
             "security_id": security_id,
             "exchange_segment": exchange_segment,
             "instrument_type": instrument_type,
@@ -48,13 +51,11 @@ def place_market_order(security_id, exchange_segment, instrument_type, transacti
             "order_type": "MARKET",
             "product_type": "INTRADAY",
             "validity": "DAY",
-            "price": 0.0
-        }
-        response = requests.post(url, json=payload, headers=HEADERS)
-        if response.status_code == 200:
-            print(f"✅ Order Placed: {security_id}")
-        else:
-            print(f"❌ Order Failed: {response.status_code} → {response.text}")
-    except Exception as e:
-        print("⚠️ Order Exception:", e)
-
+            "price": 0.0,
+        },
+        headers=_headers(),
+        timeout=(5, 15),
+    )
+    response.raise_for_status()
+    print(f"Order accepted for {security_id}")
+    return True

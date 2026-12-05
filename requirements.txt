@@ -1,2 +1,11 @@
-requests
 pandas
+numpy
+requests
+yfinance
+scikit-learn
+onnx
+onnxruntime
+skl2onnx
+schedule
+rich
+ta

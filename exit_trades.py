@@ -1,76 +1,80 @@
-# 📁 exit_trades.py — Auto exit + PnL calculation from trade_logs.csv
+import datetime
 
 import pandas as pd
-import datetime
-import os
+
 from dhan_api import get_ltp, place_market_order
-import json
+from settings import PROJECT_ROOT, load_config, require_live_trading_enabled
 
-# 🔧 Load config
-with open("config.json") as f:
-    config = json.load(f)
 
-DRY_RUN = config.get("dry_run", True)
-
-# 🛎️ macOS popup (optional)
 def notify(title, message):
-    os.system(f'''osascript -e 'display notification "{message}" with title "{title}"' ''')
+    print(f"{title}: {message}")
 
-log_file = "trade_logs.csv"
-exit_log_file = "exit_trades.csv"
 
-if not os.path.exists(log_file):
-    print("❌ No trades to exit.")
-    exit()
+def main():
+    config = load_config()
+    require_live_trading_enabled(config)
+    trade_log_path = PROJECT_ROOT / "trade_logs.csv"
+    exit_log_path = PROJECT_ROOT / "exit_trades.csv"
 
-print("🔍 Reading trade logs...")
-df = pd.read_csv(log_file)
+    if not trade_log_path.exists():
+        print("No trades to exit.")
+        return
 
-# Remove trades already exited (if any)
-if os.path.exists(exit_log_file):
-    exited_df = pd.read_csv(exit_log_file)
-    df = df[~df['security_id'].isin(exited_df['security_id'])]
+    print("Reading trade logs...")
+    trades = pd.read_csv(trade_log_path)
+    if exit_log_path.exists():
+        exited_trades = pd.read_csv(exit_log_path)
+        trades = trades[~trades["security_id"].isin(exited_trades["security_id"])]
 
-if df.empty:
-    print("✅ No open trades to exit.")
-    exit()
+    if trades.empty:
+        print("No open trades to exit.")
+        return
 
-exit_data = []
-for _, row in df.iterrows():
-    symbol = row['symbol']
-    sec_id = str(row['security_id'])
-    option_type = row['type']
-    strike = row['strike']
+    exit_data = []
+    for _, row in trades.iterrows():
+        symbol = row["symbol"]
+        security_id = str(row["security_id"])
+        option_type = row["type"]
+        strike = row["strike"]
+        quantity = int(row["quantity"]) if "quantity" in row and pd.notna(row["quantity"]) else 50
 
-    ltp = get_ltp(sec_id)
-    if not ltp:
-        print(f"❌ Failed to fetch LTP for {symbol}")
-        continue
+        ltp = get_ltp(security_id)
+        if ltp is None:
+            print(f"Failed to fetch LTP for {symbol}")
+            continue
 
-    entry_price = None  # Optional: store entry price in logs
-    qty = 50  # default lot size
-    
-    print(f"📤 Exiting {symbol} @ ₹{ltp}...")
-    
-    if DRY_RUN:
-        print(f"[Dry Run] Would place SELL order for {symbol}")
-        notify("Dry Exit", f"{symbol} exited at ₹{ltp}")
+        print(f"Exiting {symbol} @ {ltp}...")
+        if config["dry_run"]:
+            place_market_order(security_id, "NFO", "OPTIDX", "SELL", quantity)
+            notify("Dry Exit", f"Would exit {symbol} at {ltp}")
+            continue
+
+        if not place_market_order(security_id, "NFO", "OPTIDX", "SELL", quantity):
+            raise RuntimeError(f"Exit order was not accepted for {symbol}")
+        notify("Position Exited", f"{symbol} @ {ltp}")
+        exit_data.append(
+            {
+                "timestamp": datetime.datetime.now(),
+                "symbol": symbol,
+                "security_id": security_id,
+                "exit_price": ltp,
+                "option_type": option_type,
+                "strike": strike,
+            }
+        )
+
+    if exit_data:
+        pd.DataFrame(exit_data).to_csv(
+            exit_log_path,
+            mode="a",
+            index=False,
+            header=not exit_log_path.exists(),
+        )
+        print(f"Exits logged to {exit_log_path.name}")
     else:
-        place_market_order(sec_id, "NFO", "OPTIDX", "SELL", qty)
-        notify("✅ Exited Position", f"{symbol} @ ₹{ltp}")
+        print("No trades exited.")
 
-    exit_data.append({
-        "timestamp": datetime.datetime.now(),
-        "symbol": symbol,
-        "security_id": sec_id,
-        "exit_price": ltp,
-        "option_type": option_type,
-        "strike": strike
-    })
 
-if exit_data:
-    pd.DataFrame(exit_data).to_csv(exit_log_file, mode='a', index=False, header=not os.path.exists(exit_log_file))
-    print("📦 All trades exited and logged to exit_trades.csv")
-else:
-    print("⚠️ No trades exited.")
+if __name__ == "__main__":
+    main()
 
