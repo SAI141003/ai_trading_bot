@@ -1,48 +1,31 @@
-import pandas as pd
+from order_executor import create_broker
+from sahi_broker import SahiBroker
 
-CSV_FILE = "api-scrip-master-detailed.csv"
 
-def load_data():
-    print("📥 Loading instrument data...")
-    try:
-        df = pd.read_csv(CSV_FILE, low_memory=False)
-        print("✅ Instrument data loaded successfully.\n")
-        return df
-    except FileNotFoundError:
-        print("❌ ERROR: CSV file not found.")
-        exit()
-
-def filter_optidx_options(df, underlying, strike, option_type):
-    # Clean and filter
-    df['SYMBOL_NAME'] = df['SYMBOL_NAME'].astype(str).str.upper().str.strip()
-    df['INSTRUMENT_TYPE'] = df['INSTRUMENT_TYPE'].astype(str).str.upper().str.strip()
-    df['UNDERLYING_SYMBOL'] = df['UNDERLYING_SYMBOL'].astype(str).str.upper().str.strip()
-    df['OPTION_TYPE'] = df['OPTION_TYPE'].astype(str).str.upper().str.strip()
-
-    # Filter for OPTIDX
-    df = df[df['INSTRUMENT_TYPE'] == 'OPTIDX']
-    
-    # Match NIFTY/BANKNIFTY, strike, CE/PE
-    result = df[
-        (df['UNDERLYING_SYMBOL'] == underlying) &
-        (df['STRIKE_PRICE'] == float(strike)) &
-        (df['OPTION_TYPE'] == option_type)
+def filter_options(instruments, underlying, strike, option_type):
+    underlying = underlying.strip().upper()
+    option_type = option_type.strip().upper()
+    if underlying not in ("NIFTY", "BANKNIFTY") or option_type not in ("CE", "PE"):
+        raise ValueError("Lookup supports NIFTY/BANKNIFTY CE or PE contracts.")
+    return [
+        row for row in instruments
+        if row.get("segment") == SahiBroker.EXCHANGE_NFO
+        and str(row.get("underlying_symbol", "")).upper() == underlying
+        and str(row.get("option_type", "")).upper() == option_type
+        and float(row.get("strike_price", -1)) == float(strike)
     ]
 
-    return result[['SYMBOL_NAME', 'SECURITY_ID', 'STRIKE_PRICE', 'OPTION_TYPE', 'SM_EXPIRY_DATE']]
 
 if __name__ == "__main__":
-    df = load_data()
-
-    underlying = input("📈 Underlying (NIFTY or BANKNIFTY): ").strip().upper()
-    strike = input("🎯 Strike Price (e.g., 47000): ").strip()
-    option_type = input("📌 Option Type (CE or PE): ").strip().upper()
-
-    result = filter_optidx_options(df, underlying, strike, option_type)
-
-    if result.empty:
-        print("❌ No matching option found.")
+    underlying = input("Underlying (NIFTY or BANKNIFTY): ").strip().upper()
+    strike = float(input("Strike price: ").strip())
+    option_type = input("Option type (CE or PE): ").strip().upper()
+    matches = filter_options(create_broker().get_instruments(), underlying, strike, option_type)
+    if not matches:
+        print("No matching option contracts found.")
     else:
-        print("✅ Matching option(s):")
-        print(result.to_string(index=False))
-
+        for item in matches:
+            print(
+                f"{item['symbol']} | expiry {item['expiry_date']} | "
+                f"lot {item['lot_size']} | instrument id {item['id']}"
+            )

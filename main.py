@@ -1,105 +1,108 @@
-# 📁 main.py — AI Trading Bot (BANKNIFTY/NIFTY + Clean LTP + ATM Fix)
-
-import os
-import json
-import pandas as pd
-import yfinance as yf
-import joblib
 import datetime
-from dhan_api import get_ltp, place_market_order
+import json
+import os
+import time
 
-# 🔧 Load config
-with open("config.json") as f:
-    config = json.load(f)
+import joblib
+import pandas as pd
 
-DRY_RUN = config.get("dry_run", True)
-UNDERLYING = config.get("underlying", "NIFTY")
-CSV_FILE = "api-scrip-master-detailed.csv"
+from order_executor import create_broker, execute_option_buy, live_trading_enabled
+from sahi_broker import SahiBroker
 
-# 🛎️ macOS Notification
+
+CONFIG_FILE = "config.json"
+MODEL_FILE = "option_signal_model.pkl"
+TRADE_LOG_FILE = "trade_logs.csv"
+
+
+def load_config():
+    with open(CONFIG_FILE, encoding="utf-8") as config_file:
+        return json.load(config_file)
+
+
 def notify(title, message):
-    os.system(f'''osascript -e 'display notification "{message}" with title "{title}"' ''')
+    print(f"{title}: {message}")
 
-# 🧠 Load AI Model
-model_path = "option_signal_model.pkl"
-if not os.path.exists(model_path):
-    print("❌ AI model file not found: option_signal_model.pkl")
-    exit()
-model = joblib.load(model_path)
 
-# 📈 Fetch Live Index Data
-print(f"📥 Fetching {UNDERLYING} live data...")
-symbol_map = {"NIFTY": "^NSEI", "BANKNIFTY": "^NSEBANK"}
-yf_symbol = symbol_map.get(UNDERLYING)
-df = yf.download(yf_symbol, interval="15m", period="1d")
-if df.empty:
-    print("❌ Failed to fetch live data.")
-    exit()
+def candles_to_frame(candles):
+    if not candles:
+        return pd.DataFrame()
+    frame = pd.DataFrame(candles, columns=["timestamp", "Open", "High", "Low", "Close", "Volume"])
+    frame = frame.sort_values("timestamp")
+    frame["Close"] = frame["Close"] / 100
+    return frame.reset_index(drop=True)
 
-# 🧠 Feature Engineering
-df["return"] = df["Close"].pct_change()
-df["EMA5"] = df["Close"].ewm(span=5).mean()
-df["EMA20"] = df["Close"].ewm(span=20).mean()
-df["RSI"] = 100 - (100 / (1 + df["Close"].diff().clip(lower=0).rolling(14).mean() / df["Close"].diff().clip(upper=0).abs().rolling(14).mean()))
-df.dropna(inplace=True)
 
-# 🎯 Predict Signal
-latest = df.iloc[-1]
-X_live = pd.DataFrame([[latest["return"], latest["EMA5"], latest["EMA20"], latest["RSI"]]],
-                      columns=["return", "EMA5", "EMA20", "RSI"])
-signal = model.predict(X_live)[0]
-print(f"🤖 AI Signal: {'BUY CALL' if signal == 1 else 'BUY PUT' if signal == -1 else 'HOLD'}")
-if signal == 0:
-    notify("📉 AI Strategy: HOLD", "No trade placed today.")
-    exit()
+def main():
+    config = load_config()
+    underlying = str(config.get("underlying", "NIFTY")).upper()
+    if underlying not in ("NIFTY", "BANKNIFTY"):
+        raise ValueError("config.json underlying must be NIFTY or BANKNIFTY.")
 
-# 🔍 Load instrument data
-df_opt = pd.read_csv(CSV_FILE, low_memory=False)
-df_opt = df_opt[(df_opt['UNDERLYING_SYMBOL'] == UNDERLYING) & (df_opt['INSTRUMENT'] == 'OPTIDX') & (df_opt['OPTION_TYPE'].isin(['CE', 'PE']))]
-df_opt['SM_EXPIRY_DATE'] = pd.to_datetime(df_opt['SM_EXPIRY_DATE'], errors='coerce')
-df_opt = df_opt[df_opt['SM_EXPIRY_DATE'] >= pd.Timestamp.now()]
-latest_expiry = df_opt['SM_EXPIRY_DATE'].min()
-df_opt = df_opt[df_opt['SM_EXPIRY_DATE'] == latest_expiry]
+    model = joblib.load(MODEL_FILE)
+    broker = create_broker()
+    index = broker.get_index_instrument(underlying)
+    now_ms = int(time.time() * 1000)
+    candle_data = broker.get_candles(
+        index["id"],
+        SahiBroker.CANDLE_15M,
+        now_ms - 24 * 60 * 60 * 1000,
+        now_ms,
+    )
+    frame = candles_to_frame(candle_data.get("candles", []))
+    if frame.empty:
+        raise RuntimeError(f"Sahi returned no recent candles for {underlying}.")
 
-# 📊 Approx LTP
-ltp = float(df["Close"].iloc[-1])
-print(f"✅ {UNDERLYING} LTP (approx): ₹{ltp}")
+    frame["return"] = frame["Close"].pct_change()
+    frame["EMA5"] = frame["Close"].ewm(span=5).mean()
+    frame["EMA20"] = frame["Close"].ewm(span=20).mean()
+    gains = frame["Close"].diff().clip(lower=0).rolling(14).mean()
+    losses = frame["Close"].diff().clip(upper=0).abs().rolling(14).mean()
+    frame["RSI"] = 100 - (100 / (1 + gains / losses))
+    frame.dropna(inplace=True)
+    if frame.empty:
+        raise RuntimeError(f"Not enough Sahi candles to calculate the {underlying} signal.")
 
-# 🎯 Find CE and PE rows with NaN-safe argsort
-ce_strikes = df_opt[df_opt['OPTION_TYPE'] == 'CE']['STRIKE_PRICE'].dropna()
-pe_strikes = df_opt[df_opt['OPTION_TYPE'] == 'PE']['STRIKE_PRICE'].dropna()
-ce_row = df_opt[df_opt['OPTION_TYPE'] == 'CE'].iloc[(ce_strikes - ltp).abs().argsort().iloc[0]]
-pe_row = df_opt[df_opt['OPTION_TYPE'] == 'PE'].iloc[(pe_strikes - ltp).abs().argsort().iloc[0]]
+    latest = frame.iloc[-1]
+    features = pd.DataFrame(
+        [[latest["return"], latest["EMA5"], latest["EMA20"], latest["RSI"]]],
+        columns=["return", "EMA5", "EMA20", "RSI"],
+    )
+    signal = model.predict(features)[0]
+    signal_text = "BUY CALL" if signal == 1 else "BUY PUT" if signal == -1 else "HOLD"
+    print(f"AI Signal: {signal_text}")
+    if signal == 0:
+        notify("AI Strategy: HOLD", "No trade placed.")
+        return
 
-# 🛒 Execute Trade
-order_row = ce_row if signal == 1 else pe_row
-symbol = order_row['SYMBOL_NAME']
-security_id = str(order_row['SECURITY_ID'])
-strike = float(order_row['STRIKE_PRICE'])
-option_type = order_row['OPTION_TYPE']
-instrument_type = order_row['INSTRUMENT_TYPE']
-exchange_segment = order_row['EXCH_ID']
-lot_size = int(order_row['LOT_SIZE']) if not pd.isna(order_row['LOT_SIZE']) else 50
+    underlying_price = broker.get_ltp(index["id"])
+    option_type = "CE" if signal == 1 else "PE"
+    option = broker.find_atm_option(underlying, option_type, underlying_price)
+    quantity = int(option["lot_size"])
+    result = execute_option_buy(broker, option, quantity, config)
+    trade = {
+        "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+        "symbol": option["symbol"],
+        "strike": float(option["strike_price"]),
+        "type": option_type,
+        "security_id": str(option["id"]),
+        "quantity": result.get("qty", quantity),
+        "entry_price": result.get("avg_price"),
+        "order_id": result.get("order_id"),
+        "stop_order_id": result.get("stop_order_id"),
+        "dry_run": result.get("dry_run", False),
+    }
+    pd.DataFrame([trade]).to_csv(
+        TRADE_LOG_FILE,
+        mode="a",
+        index=False,
+        header=not os.path.exists(TRADE_LOG_FILE),
+    )
+    if live_trading_enabled(config):
+        notify("Sahi trade placed", f"BUY {option_type}: {option['symbol']}")
+    else:
+        notify("Dry Run", f"Would BUY {option_type}: {option['symbol']}")
 
-if DRY_RUN:
-    print(f"[Dry Run] Would place order for {symbol} ({option_type})")
-    notify("🧪 Dry Run", f"Simulated {option_type}: {symbol}")
-else:
-    place_market_order(security_id, exchange_segment, instrument_type, "BUY", lot_size)
-    notify("✅ Trade Placed", f"AI - BUY {option_type}: {symbol}")
 
-# 🗃️ Log the trade
-log = pd.DataFrame([{
-    "timestamp": datetime.datetime.now(),
-    "symbol": symbol,
-    "strike": strike,
-    "type": option_type,
-    "security_id": security_id
-}])
-
-log_file = "trade_logs.csv"
-try:
-    log.to_csv(log_file, mode='a', index=False, header=not os.path.exists(log_file))
-    print("📊 Trade logged to trade_logs.csv")
-except Exception as e:
-    print(f"⚠️ Failed to log trade: {e}")
+if __name__ == "__main__":
+    main()

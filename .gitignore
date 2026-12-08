@@ -1,0 +1,5 @@
+.env
+trade_state.sqlite3
+*.sqlite3
+__pycache__/
+.pytest_cache/
