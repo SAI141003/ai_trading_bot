@@ -1,76 +1,152 @@
-# 📁 exit_trades.py — Auto exit + PnL calculation from trade_logs.csv
-
-import pandas as pd
 import datetime
 import os
-from dhan_api import get_ltp, place_market_order
-import json
 
-# 🔧 Load config
-with open("config.json") as f:
-    config = json.load(f)
+import pandas as pd
 
-DRY_RUN = config.get("dry_run", True)
+from order_executor import create_broker, live_trading_enabled
+from sahi_broker import SahiBroker
 
-# 🛎️ macOS popup (optional)
-def notify(title, message):
-    os.system(f'''osascript -e 'display notification "{message}" with title "{title}"' ''')
 
-log_file = "trade_logs.csv"
-exit_log_file = "exit_trades.csv"
+EXIT_LOG_FILE = "exit_trades.csv"
+OPEN_ORDER_STATES = {"Open", "OpenPartial"}
 
-if not os.path.exists(log_file):
-    print("❌ No trades to exit.")
-    exit()
 
-print("🔍 Reading trade logs...")
-df = pd.read_csv(log_file)
+def exit_positions(broker):
+    if not os.path.exists("trade_logs.csv"):
+        print("No bot trade log is available; refusing to exit untracked positions.")
+        return []
+    trade_log = pd.read_csv("trade_logs.csv")
+    if "dry_run" not in trade_log or "order_id" not in trade_log:
+        print("Trade log has no confirmed Sahi live entries; refusing to exit untracked positions.")
+        return []
+    live_entries = trade_log[
+        (trade_log["dry_run"].astype(str).str.lower() == "false")
+        & trade_log["order_id"].notna()
+    ]
+    tracked_symbols = set(live_entries["symbol"].dropna().astype(str))
+    if not tracked_symbols:
+        print("No confirmed Sahi live entries to exit.")
+        return []
 
-# Remove trades already exited (if any)
-if os.path.exists(exit_log_file):
-    exited_df = pd.read_csv(exit_log_file)
-    df = df[~df['security_id'].isin(exited_df['security_id'])]
+    positions = broker.get_positions()
+    orders = broker.get_orders()
+    exits = []
 
-if df.empty:
-    print("✅ No open trades to exit.")
-    exit()
+    for position in positions:
+        symbol = position.get("symbol")
+        original_quantity = int(position.get("net_qty", 0))
+        if (
+            position.get("exchange_segment") != SahiBroker.EXCHANGE_NFO
+            or symbol not in tracked_symbols
+            or original_quantity <= 0
+        ):
+            continue
 
-exit_data = []
-for _, row in df.iterrows():
-    symbol = row['symbol']
-    sec_id = str(row['security_id'])
-    option_type = row['type']
-    strike = row['strike']
+        sell_orders = [
+            order for order in orders
+            if order.get("exchange_segment") == SahiBroker.EXCHANGE_NFO
+            and order.get("symbol") == symbol
+            and order.get("txn_type") == SahiBroker.TXN_SELL
+            and order.get("status") in OPEN_ORDER_STATES
+        ]
+        stop_filled_quantity = 0
+        if any(order.get("order_type") != SahiBroker.ORDER_TYPE_STOP_MARKET for order in sell_orders):
+            print(f"Skipping {symbol}: an active sell order already exists.")
+            continue
 
-    ltp = get_ltp(sec_id)
-    if not ltp:
-        print(f"❌ Failed to fetch LTP for {symbol}")
-        continue
+        for stop_order in sell_orders:
+            broker.cancel_order(stop_order["order_id"])
+            status = broker.get_order_status(stop_order["order_id"])
+            if status.get("status") in OPEN_ORDER_STATES:
+                raise RuntimeError(f"Could not cancel protective stop-loss for {symbol}; refusing duplicate exit.")
+            stop_filled_quantity += int(status.get("filled_qty", 0))
 
-    entry_price = None  # Optional: store entry price in logs
-    qty = 50  # default lot size
-    
-    print(f"📤 Exiting {symbol} @ ₹{ltp}...")
-    
-    if DRY_RUN:
-        print(f"[Dry Run] Would place SELL order for {symbol}")
-        notify("Dry Exit", f"{symbol} exited at ₹{ltp}")
+        refreshed_positions = broker.get_positions()
+        refreshed = next(
+            (
+                item for item in refreshed_positions
+                if item.get("exchange_segment") == SahiBroker.EXCHANGE_NFO
+                and item.get("symbol") == symbol
+            ),
+            None,
+        )
+        refreshed_quantity = int((refreshed or {}).get("net_qty", 0))
+        quantity = min(refreshed_quantity, max(original_quantity - stop_filled_quantity, 0))
+        if quantity <= 0:
+            continue
+
+        current_orders = broker.get_orders()
+        if any(
+            order.get("exchange_segment") == SahiBroker.EXCHANGE_NFO
+            and order.get("symbol") == symbol
+            and order.get("txn_type") == SahiBroker.TXN_SELL
+            and order.get("status") in OPEN_ORDER_STATES
+            for order in current_orders
+        ):
+            print(f"Skipping {symbol}: an active sell order appeared during reconciliation.")
+            continue
+
+        order_payload = {
+            "exchange_segment": SahiBroker.EXCHANGE_NFO,
+            "symbol": symbol,
+            "txn_type": SahiBroker.TXN_SELL,
+            "qty": quantity,
+            "order_type": SahiBroker.ORDER_TYPE_MARKET,
+            "product": SahiBroker.PRODUCT_INTRADAY,
+            "validity": SahiBroker.VALIDITY_DAY,
+            "price": 0,
+        }
+        submitted_at_ms = int(datetime.datetime.now().timestamp() * 1000)
+        try:
+            response = broker.place_order(**order_payload)
+            order_ids = response.get("order_ids", [])
+            if len(order_ids) != 1:
+                raise RuntimeError(f"Expected one Sahi exit order id for {symbol}; received {len(order_ids)}.")
+            order_id = str(order_ids[0])
+        except Exception:
+            matching_order = broker.reconcile_order(
+                symbol, quantity, SahiBroker.TXN_SELL, submitted_at_ms
+            )
+            if matching_order is None:
+                raise
+            order_id = str(matching_order["order_id"])
+
+        status = broker.get_order_status(order_id)
+        if status.get("status") == "Rejected":
+            raise RuntimeError(f"Sahi rejected the exit for {symbol}: {status.get('rejection_reason')}")
+        quote = broker.get_quote(position["instrument_id"])
+        exits.append({
+            "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+            "symbol": symbol,
+            "security_id": str(position["instrument_id"]),
+            "quantity": quantity,
+            "exit_price": int(quote["last_trade_price"]) / 100,
+            "order_id": order_id,
+            "status": status.get("status"),
+        })
+
+    if exits:
+        pd.DataFrame(exits).to_csv(
+            EXIT_LOG_FILE,
+            mode="a",
+            index=False,
+            header=not os.path.exists(EXIT_LOG_FILE),
+        )
+        print(f"Recorded {len(exits)} Sahi exit order(s) in {EXIT_LOG_FILE}.")
     else:
-        place_market_order(sec_id, "NFO", "OPTIDX", "SELL", qty)
-        notify("✅ Exited Position", f"{symbol} @ ₹{ltp}")
+        print("No open long NFO positions to exit.")
+    return exits
 
-    exit_data.append({
-        "timestamp": datetime.datetime.now(),
-        "symbol": symbol,
-        "security_id": sec_id,
-        "exit_price": ltp,
-        "option_type": option_type,
-        "strike": strike
-    })
 
-if exit_data:
-    pd.DataFrame(exit_data).to_csv(exit_log_file, mode='a', index=False, header=not os.path.exists(exit_log_file))
-    print("📦 All trades exited and logged to exit_trades.csv")
-else:
-    print("⚠️ No trades exited.")
+def main():
+    from order_executor import load_config
 
+    config = load_config()
+    if not live_trading_enabled(config):
+        print("Dry run: live position reads and exit orders are disabled.")
+        return
+    exit_positions(create_broker())
+
+
+if __name__ == "__main__":
+    main()
